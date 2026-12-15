@@ -1,0 +1,89 @@
+name: Delivery Day launcher on Apple Silicon
+on:
+  push:
+    branches: [qa/mac-launcher-675]
+    paths: [.github/workflows/check-mac.yml]
+permissions: {}
+jobs:
+  startup:
+    strategy:
+      fail-fast: false
+      matrix:
+        mac: [macos-15, macos-26]
+        format: [dmg, zip]
+    runs-on: ${{ matrix.mac }}
+    timeout-minutes: 6
+    steps:
+      - name: Download the public Mac launcher and validate package
+        shell: bash
+        env:
+          FORMAT: ${{ matrix.format }}
+        run: |
+          set -euo pipefail
+          sw_vers
+          test "$(uname -m)" = arm64
+          url="https://github.com/germanx418-art/Delivery-Day-Updates/releases/download/preview-675"
+          curl -fsSL --retry 3 --proto '=https' --max-time 90 "$url/Delivery-Day-Launcher-Mac.$FORMAT" -o "launcher.$FORMAT"
+          folder="$RUNNER_TEMP/Applications"
+          app='Delivery Day Launcher.app'
+          mkdir -p "$folder"
+          if [[ "$FORMAT" = dmg ]]; then
+            echo '99b576cf3418933388d688d7b3147f660248ade28e613e54318766d50bb4c076  launcher.dmg' | shasum -a 256 -c -
+            hdiutil verify launcher.dmg || echo 'Disk image validation warning'
+            mountpoint="$RUNNER_TEMP/mounted"
+            hdiutil attach -readonly -nobrowse -mountpoint "$mountpoint" launcher.dmg
+            test "$(readlink "$mountpoint/Applications")" = /Applications
+            ditto "$mountpoint/$app" "$folder/$app"
+            hdiutil detach "$mountpoint"
+          else
+            echo '52f5b1b5e5824a24873c861345cc9953e446e77ce86abb93d9e9f0481a032a74  launcher.zip' | shasum -a 256 -c -
+            ditto -x -k launcher.zip "$folder"
+          fi
+          cd "$folder/$app"
+          plutil -lint Contents/Info.plist
+          ver=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Contents/Info.plist)
+          test "$ver" = 1.3.0
+          file Contents/MacOS/DeliveryDayLauncher
+          stat -f '%Sp %z' Contents/MacOS/DeliveryDayLauncher
+          test -x Contents/MacOS/DeliveryDayLauncher
+          echo 'aa0f75eaa18d91fcefcdbbb224a3bdfca43b3c24470b123d24474a05685e8d63  Contents/MacOS/DeliveryDayLauncher' | shasum -a 256 -c -
+          codesign --verify --deep --strict --verbose=2 .
+      - name: Report distribution policy separately from startup
+        shell: bash
+        run: |
+          app="$RUNNER_TEMP/Applications/Delivery Day Launcher.app"
+          spctl --assess --type execute -vv "$app" || echo "Not approved for default Gatekeeper policy"
+          syspolicy_check distribution "$app" || echo "Not notarized"
+      - name: Open through Launch Services and check the update offer
+        shell: bash
+        run: |
+          set -euo pipefail
+          app="$RUNNER_TEMP/Applications/Delivery Day Launcher.app"
+          test ! -e "$HOME/Library/Application Support/DeliveryDayPreview/launcher.session"
+          /usr/bin/open -n "$app"
+          python3 - <<'PY'
+          import json, time, pathlib, urllib.request
+          directory = pathlib.Path.home() / "Library/Application Support/DeliveryDayPreview"
+          base = "http://127.0.0.1:46173"
+          def check():
+              if (directory / "startup-error.txt").exists():
+                  raise RuntimeError("Launcher startup error")
+              token = (directory / "launcher.session").read_text().strip()
+              with urllib.request.urlopen(base + "/",timeout=3) as r:
+                  assert "1.3.0" in r.read().decode()
+              query = urllib.request.Request(base+"/state",data=b"",headers={"Origin":base,"X-Session":token})
+              with urllib.request.urlopen(query,timeout=3) as r:
+                  state = json.load(r)
+              print({k:state[k] for k in ["Build","Platform","Checked","Online","Latest","Download","Failed"]}, flush=True)
+              assert state["Platform"] == "mac" and not state["Failed"]
+              return state["Checked"] and state["Online"] and state["Latest"]==675 and state["Download"]==763104392
+          for _ in range(35):
+              time.sleep(1)
+              try:
+                  if check(): break
+              except OSError: pass
+          else: raise RuntimeError("No release offer from launcher")
+          time.sleep(5)
+          assert check()
+          print("PASS launch, interface and public build offer")
+          PY
